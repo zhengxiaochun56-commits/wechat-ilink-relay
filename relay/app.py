@@ -21,6 +21,7 @@ from urllib.parse import quote, urljoin
 import aiohttp
 from aiohttp import web
 
+from . import __version__
 from .config import Config
 from .crypto_util import MalformedKeyError, StreamDecryptor, parse_aes_key, parse_hex_key
 from .db import Db
@@ -125,6 +126,8 @@ class Relay:
         self._typing_context = ""
         self._last_receipt_at: dict[str, float] = {}
         self._session_alerted = False
+        self.last_poll_ok_at = 0.0
+        self.last_inbound_at = 0.0
         self._http: aiohttp.ClientSession | None = None
 
     # ------------------------------------------------------------------ http
@@ -151,6 +154,23 @@ class Relay:
                     await result
             except Exception:
                 log.exception("alert hook failed event=%s", event)
+        # External delivery: webhook and/or wake-mail channel (batch_id
+        # carries the event name so the mailbox wake is self-describing).
+        if self.cfg.alert_webhook_url:
+            try:
+                http = await self._http_session()
+                async with http.post(
+                        self.cfg.alert_webhook_url, json=payload,
+                        timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    await resp.read()
+            except Exception:
+                log.warning("alert webhook failed event=%s", event)
+        if self.cfg.alert_via_wake_mail and self.cfg.wake_email_endpoint \
+                and event != "backlog":
+            try:
+                await self._send_wake_once(f"alert-{event}")
+            except Exception:
+                log.warning("alert wake-mail failed event=%s", event)
 
     def _spawn(self, coro):
         task = asyncio.ensure_future(coro)
@@ -609,11 +629,28 @@ class Relay:
                 sent += 1
         return sent
 
+    async def self_check(self, now: float | None = None) -> bool:
+        """Alert (cooldown) when polling stalls while session looks ok."""
+        now = time.time() if now is None else now
+        if not self.session_ok or not self.last_poll_ok_at:
+            return False
+        if now - self.last_poll_ok_at < 300:
+            return False
+        last = float(self.db.get_meta("poll_stale_last_alert_at", "0") or 0)
+        if now - last < self.cfg.backlog_alert_cooldown_s:
+            return False
+        self.db.set_meta("poll_stale_last_alert_at", str(now))
+        await self._alert(
+            "poll_stale",
+            last_poll_ok_age_s=int(now - self.last_poll_ok_at))
+        return True
+
     async def wake_retry_loop(self):
         while not self._stopping:
             try:
                 await self.process_wake_outbox()
                 await self.check_backlog()
+                await self.self_check()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -638,6 +675,9 @@ class Relay:
         if self.db.get_meta("session_import_open", "") != "1":
             self.set_session_ok(True)
         self._session_alerted = False
+        self.last_poll_ok_at = time.time()
+        if msgs:
+            self.last_inbound_at = time.time()
         for msg in msgs:
             await self.process_message(msg)  # raises -> cursor not advanced
         if new_buf != buf:
@@ -692,7 +732,11 @@ class Relay:
                 except FileNotFoundError:
                     pass  # already gone; still drop the DB row
             self.db.delete_media(media["media_id"])
+            self.db.delete_media_secret(media["media_id"])
             removed += 1
+        self.db.retention_cleanup(
+            now, self.cfg.seen_retain_days, self.cfg.acked_retain_days,
+            self.cfg.outbound_retain_days)
         return removed
 
     async def shutdown(self):
@@ -759,19 +803,44 @@ def segment_text(text: str, limit: int) -> list[str]:
 def build_app(relay: Relay) -> web.Application:
     cfg = relay.cfg
 
+    _auth_fails: dict[str, list[float]] = {}
+    _ADMIN_PATHS = ("/session/import", "/session/reset",
+                    "/owner/confirm", "/owner/pending")
+
     @web.middleware
     async def auth_middleware(request, handler):
-        if request.path == "/health":
+        if request.path == "/health" and not cfg.health_require_auth:
             return await handler(request)
-        if not bearer_ok(request.headers.get("Authorization"), cfg.relay_token):
+        auth = request.headers.get("Authorization")
+        ok = bearer_ok(auth, cfg.relay_token)
+        if cfg.admin_token and request.path in _ADMIN_PATHS:
+            ok = bearer_ok(auth, cfg.admin_token)
+        elif cfg.admin_token and bearer_ok(auth, cfg.admin_token):
+            ok = True
+        if not ok:
+            ip = request.remote or "unknown"
+            now = time.time()
+            fails = [ts for ts in _auth_fails.get(ip, [])
+                     if now - ts < cfg.auth_fail_window_s]
+            fails.append(now)
+            _auth_fails[ip] = fails
+            if len(fails) > cfg.auth_fail_limit:
+                return json_response({"error": "too_many_auth_failures"},
+                                     status=429)
             return json_response({"error": "unauthorized"}, status=401)
         return await handler(request)
 
     app = web.Application(middlewares=[auth_middleware])
 
     async def health(request):
+        try:
+            disk_free = shutil.disk_usage(relay.data_dir).free
+        except OSError:
+            disk_free = -1
+        wake = relay.db.wake_counts()
         return json_response({
             "ok": True,
+            "version": __version__,
             "session_ok": relay.session_ok,
             "queue_depth": relay.db.queue_depth(),
             "oldest_unacked_age_s": int(relay.oldest_unacked_age_s()),
@@ -779,6 +848,11 @@ def build_app(relay: Relay) -> web.Application:
                 and not relay._typing_task.done(),
             "uptime_s": int(time.time() - relay.started_at),
             "uptime": int(time.time() - relay.started_at),
+            "last_poll_ok_at": int(relay.last_poll_ok_at),
+            "last_inbound_at": int(relay.last_inbound_at),
+            "wake_pending": wake["pending"],
+            "wake_dead_letter": wake["dead_letter"],
+            "disk_free_bytes": disk_free,
         })
 
     async def get_queue(request):
@@ -801,6 +875,8 @@ def build_app(relay: Relay) -> web.Application:
                 slim_batches.append({
                     "batch_id": b.get("batch_id"),
                     "created_at": b.get("created_at"),
+                    "received_at": b.get("received_at",
+                                         b.get("created_at")),
                     "sender_id": b.get("sender_id"),
                     "text": b.get("text", ""),
                     "text_truncated": b.get("text_truncated", False),
@@ -820,6 +896,11 @@ def build_app(relay: Relay) -> web.Application:
         batch_id = str(data.get("batch_id") or "")
         if not batch_id:
             return json_response({"error": "batch_id required"}, status=400)
+        if cfg.ack_require_replied and not data.get("replied"):
+            return json_response(
+                {"error": "ack_requires_replied",
+                 "hint": "reply first, then ack with replied=true"},
+                status=409)
         exists, already = relay.db.ack(batch_id)
         if relay.db.queue_depth() == 0:
             relay._spawn(relay.stop_typing())
@@ -855,6 +936,31 @@ def build_app(relay: Relay) -> web.Application:
             return json_response({"error": "owner_only"}, status=403)
         sender = owner
         token = relay.db.context_token(sender)
+        idem_key = request.headers.get("Idempotency-Key", "").strip()
+        text_md5 = hashlib.md5(text.encode()).hexdigest()
+        if idem_key:
+            if not valid_idempotency_key(idem_key):
+                return json_response({"error": "bad Idempotency-Key"},
+                                     status=400)
+            existing = relay.db.outbound_get(idem_key)
+            if existing:
+                if existing["md5"] and existing["md5"] != text_md5:
+                    return json_response(
+                        {"ok": False, "status": existing["status"],
+                         "error": "idempotency_conflict", "duplicate": True},
+                        status=409)
+                if existing["status"] == "sent":
+                    return json_response(
+                        {"ok": True, "status": "sent", "duplicate": True,
+                         "idempotency_key": idem_key})
+                if not (existing["status"] == "failed"
+                        and existing["error"] == "token_expired"):
+                    return json_response(
+                        {"ok": False, "status": existing["status"],
+                         "error": "duplicate_not_sent", "duplicate": True},
+                        status=409)
+            relay.db.outbound_put(idem_key, "text", "", "received",
+                                  size=len(text.encode()), md5=text_md5)
         segments = segment_text(text, cfg.text_segment_chars)
         sent = 0
         for i, segment in enumerate(segments):
@@ -864,18 +970,32 @@ def build_app(relay: Relay) -> web.Application:
                 await relay.ilink.send_text(sender, segment, token)
                 sent += 1
             except TokenExpiredError:
+                if idem_key and sent == 0:
+                    relay.db.outbound_put(
+                        idem_key, "text", "", "failed", "token_expired",
+                        size=len(text.encode()), md5=text_md5)
                 return json_response(
                     {"error": "token_expired", "sent_segments": sent,
+                     "retryable": sent == 0,
                      "hint": "owner must send a WeChat message first"},
                     status=409,
                 )
             except (SendUnknownError, ILinkError) as exc:
+                if idem_key:
+                    relay.db.outbound_put(
+                        idem_key, "text", "", "send_unknown",
+                        type(exc).__name__,
+                        size=len(text.encode()), md5=text_md5)
                 return json_response(
                     {"error": "send_unknown", "sent_segments": sent,
                      "detail": type(exc).__name__},
                     status=502,
                 )
-        return json_response({"ok": True, "sent_segments": sent})
+        if idem_key:
+            relay.db.outbound_put(idem_key, "text", "", "sent",
+                                  size=len(text.encode()), md5=text_md5)
+        return json_response({"ok": True, "sent_segments": sent,
+                              "idempotency_key": idem_key or None})
 
     async def reply_media(request):
         kind = request.query.get("kind", "")

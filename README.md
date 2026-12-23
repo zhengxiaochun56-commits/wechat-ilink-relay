@@ -1,4 +1,4 @@
-# 微信 iLink 中继 v2.2.2（全媒体版）
+# 微信 iLink 中继 v2.3.0（全媒体版）
 
 单容器 All-in-One：Python 3.11 + asyncio + aiohttp + cryptography。
 长轮询收消息 → 媒体流式下载解密落盘 → SQLite 队列 → 独立 wake-mail Worker 唤醒邮件（只带 batch_id）→ 客户端拉队列处理 → 文字/图片/文件/视频经中继回微信 → ack 排空。
@@ -266,8 +266,60 @@ node --test wake-mail-worker/test/mime.test.mjs
 - 无意义不唤醒：无文字/转写/媒体的消息（如空白、未知类型）只记去重，不入队、不唤醒、不回执；重复投递同样不重复唤醒。
 - 长文本截断提示：批次 `text` 上限 `BATCH_TEXT_MAX_CHARS`（默认 8000，0=不限），超限截断并在文末标注「已截断：原文 N 字」，payload 带 `text_truncated`/`text_original_chars`；合并批次同样适用。
 - queue 增量精简：`GET /queue?slim=1&since=<epoch>&limit=<N>` 只返精简字段（batch_id/created_at/sender_id/text/text_truncated/message_count/media_ids/media 精简元数据），`since` 只拉该时间后批次；`QUEUE_SLIM_DEFAULT=1` 可设为默认精简。`queue.py list [since_epoch]` 默认走 slim。
-- 上下文截断/摘要上限可调（queue.py）：`CONTEXT_LOG_MAX`（日志留存条数，默认 200）、`CONTEXT_SHOW`（context_recent 返回条数，默认 30）、`CONTEXT_TEXT_CAP`（每条字数上限，默认 2000，超限标注已截断）。
+- 上下文截断/摘要上限可调（queue.py）：`CONTEXT_LOG_MAX`（日志留存条数，默认 200）、`CONTEXT_SHOW`（context_recent 返回条数，默认 10）、`CONTEXT_TEXT_CAP`（每条字数上限，默认 500，超限标注已截断）。
 - 媒体去重不重复传：入站同一 CDN 对象（encrypt_query_param 相同）已落盘时直接复用，不重复下载解密；出站靠 Idempotency-Key 防重复发送（见媒体重试）。
+
+
+## 架构
+
+```
+微信 ClawBot/iLink ──长轮询──> 中继容器（relay/，SQLite 队列+媒体落盘）
+                                  │ 唤醒（只带 batch_id）
+                                  v
+                          wake-mail Worker ──邮件──> 客户端
+                                  ^                    │ queue.py 拉队列
+                                  └────── /reply 回微信 ┘
+```
+单实例部署（SQLite+长轮询，不支持多副本同账号）；数据全在 `DATA_DIR`（默认 /data）。
+
+## 运维
+- 监控：轮询 `/health`，重点看 `session_ok`、`last_poll_ok_at`（长时间不更新=轮询卡住）、`queue_depth`/`oldest_unacked_age_s`、`wake_dead_letter`、`disk_free_bytes`。`HEALTH_REQUIRE_AUTH=1` 可给 health 加鉴权。
+- 报警：`session_revoked`/`disk_full`/`wake_dead_letter`/`backlog` 事件默认经 wake-mail 通道发 `alert-<event>` 唤醒邮件（`ALERT_VIA_WAKE_MAIL=0` 关），也可设 `ALERT_WEBHOOK_URL` POST JSON。
+- 备份：停容器或用 SQLite 在线备份复制 `DATA_DIR` 整个目录（含 session，等同密码，加密保管）；恢复=挂回目录重启。
+- 升级/回滚：拉新镜像/代码重启即可，DB 自动迁移；回滚换回旧镜像，数据目录不动。升级前先备份。
+- 安全分级：设 `ADMIN_TOKEN` 后 session 导入/重置、主人确认只认 admin token，日常 `RELAY_TOKEN` 只能收发；鉴权失败限速 `AUTH_FAIL_LIMIT`/`AUTH_FAIL_WINDOW_S`（超限 429）。context_token/aes_key/session 明文在数据目录，卷请加密、权限收紧。
+- 数据保留：`SEEN_RETAIN_DAYS`（30）/`ACKED_RETAIN_DAYS`（7）/`OUTBOUND_RETAIN_DAYS`（7）自动清理，0=不清理；媒体 ack 后 1 小时清理、密钥随删。
+- 防漏回：`ACK_REQUIRE_REPLIED=1` 时 ack 必须带 `replied=true`，强制先回复后 ack。
+- 文字幂等：`POST /reply` 支持 `Idempotency-Key`，同媒体口径（sent 重放不重发、token_expired 可重试、冲突 409）。
+- queue.py 发图压缩依赖 ffmpeg（可选）：没有时降级发送原图并提示；context-log 明文存本地，注意保管。
+
+## 接口错误码
+| 码 | 含义 |
+|---|---|
+| 400 | 参数错（text/batch_id 缺失、session 格式、Idempotency-Key 非法、voice 非 SILK） |
+| 401 | Bearer 不对 |
+| 403 | 非主人 sender_id / wake 收件不在允许列表 |
+| 404 | media/key 不存在 |
+| 405 | wake-mail 非 POST |
+| 409 | token_expired、duplicate_not_sent、idempotency_conflict、session 已有效不可覆盖、ack 未带 replied |
+| 410 | session 有效时重复导入 |
+| 413 | 请求体/媒体超上限 |
+| 429 | 鉴权失败限速 |
+| 500 | wake-mail 未配置发信 |
+| 502 | send_unknown / wake 发信失败 |
+| 507 | 磁盘满 |
+
+
+## 客户端规程：上下文与自动换旁聊
+- 上下文到约 60% 时主动开新旁聊：生成 ≤800 字交接摘要（重要事项/待办/最近对话，标注规则抽取、关键决定以长期记忆为准），带摘要切换并通知主人；无自动机制时由客户端在上下文变长/被压缩时主动提议、主人确认后切换。
+- 短句/指代/数字选择先看共用日志最近 10 条接上文，完整消息不读省 token；重要事项（决定/拍板/部署/取消/待办/截止等及纯数字选项）自动标记，重要项目决定跨渠道同步。
+- 回复前自检：草稿主谈另一渠道/项目而问题没提=串题改掉；数字选择复述选了哪项；答非所问重答；过长拆短。日志与聊天不放密钥真值，敏感内容整条记 [敏感内容已略]。
+
+
+### 上下文防跑题（context_policy.py，0-token 规则）
+- `plan_context(text)` 判定：短句/指代/纯数字选择 → 只读共用日志近 3 轮；完整自包含任务 → 不读旧上下文（省 token 防跑题）；显式换话题 → 清旧上下文。`queue.py list` 输出 `plan_context` 并按判定裁剪 `context_recent`。
+- 回复前自检 `self_check(question, draft)`：数字选择须复述选了哪项、空稿拦截、过长拆短；串题（草稿主谈另一渠道/项目而问题没提）人工改掉。
+- 共用日志重要标记 `mark_important`：决定/拍板/部署/取消/待办/截止等关键词或纯数字选项标 `important=true` 落日志。
 
 
 ## License

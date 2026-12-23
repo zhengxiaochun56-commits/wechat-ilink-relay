@@ -1,1 +1,3 @@
-"""WeChat iLink relay v2.1."""
+"""WeChat iLink relay."""
+
+__version__ = "2.3.0"

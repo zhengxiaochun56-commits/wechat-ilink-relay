@@ -1,2 +1,2 @@
-aiohttp>=3.9
-cryptography>=42
+aiohttp==3.14.5
+cryptography==51.0.1

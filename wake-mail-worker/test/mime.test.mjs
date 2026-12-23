@@ -40,8 +40,9 @@ test("buildRawMime rejects header injection", () => {
 });
 
 test("index.js uses EmailMessage, byte-length limit, no MailChannels", () => {
-  const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
-  assert.match(src, /import \{ EmailMessage \} from "cloudflare:email";/);
+  const index = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+  assert.match(index, /import \{ EmailMessage \} from "cloudflare:email";/);
+  const src = readFileSync(new URL("../src/handler.js", import.meta.url), "utf8");
   assert.match(src, /new EmailMessage\(env\.WAKE_FROM, to, rawMime\)/);
   assert.match(src, /new TextEncoder\(\)\.encode\(raw\)\.byteLength > MAX_BODY/);
   assert.ok(!src.includes("api.mailchannels.net"), "MailChannels branch removed");
