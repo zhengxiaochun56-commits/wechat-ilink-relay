@@ -1,0 +1,24 @@
+# Placeholder only: no real domain, address or secret in this repo.
+name = "wake-mail"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# Set at deploy time (do NOT commit real values):
+#   wrangler secret put WAKE_SECRET
+# [vars]
+# WAKE_FROM = "wake@<your-domain>"
+# WAKE_ALLOWED_TO = "<recipient-1>,<recipient-2>"
+#
+# Option 1: Cloudflare Email Service binding (code sends an
+# EmailMessage with raw RFC 822 MIME via cloudflare:email)
+# [[send_email]]
+# name = "SEND_EMAIL"
+# destination_address = "<recipient>"
+#
+# Option 2: generic HTTPS mail API (instead of the binding)
+# [vars]
+# MAIL_API_URL = "https://<mail-api-host>/<send-path>"
+#   wrangler secret put MAIL_API_KEY
+#
+# Routes (deploy-time choice, e.g. wake-mail.<your-domain>):
+# routes = [{ pattern = "wake-mail.<your-domain>", custom_domain = true }]

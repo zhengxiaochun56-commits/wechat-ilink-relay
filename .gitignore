@@ -1,0 +1,15 @@
+.env
+.relay-token
+*wake-secret*
+*secret*.txt
+context-log.jsonl
+conversation.jsonl
+login/
+data/
+*.db
+*.sqlite*
+session*.json
+__pycache__/
+*.pyc
+.venv*/
+*.tar.gz
