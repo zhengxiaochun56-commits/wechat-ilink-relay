@@ -770,6 +770,70 @@ class DeepFixTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.fake.media_messages), 1)
         self.assertEqual(calls["n"], 2)
 
+    # Token-saving: meaningless no wake, long-text cap, slim/since queue,
+    # inbound media dedup by encrypt_query_param.
+    async def test_token_saving_meaningless_and_truncation(self):
+        await self.bind_owner()
+        wakes = len(self.wake_payloads)
+        result = await self.relay.process_message({
+            "from_user_id": "owner-1", "msg_id": "m-empty",
+            "item_list": [{"type": 1, "text_item": {"text": "   "}}],
+        })
+        self.assertIsNone(result)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.wake_payloads), wakes)
+        self.relay.cfg.batch_text_max_chars = 10
+        self.relay.cfg.batch_merge_window_s = 0
+        batch = await self.relay.process_message({
+            "from_user_id": "owner-1", "msg_id": "m-long",
+            "item_list": [{"type": 1, "text_item": {"text": "x" * 50}}],
+        })
+        rows = [b for b in self.relay.db.unacked_batches()
+                if b["batch_id"] == batch]
+        self.assertTrue(rows[0]["text_truncated"])
+        self.assertEqual(rows[0]["text_original_chars"], 50)
+        self.assertIn("已截断", rows[0]["text"])
+
+    async def test_queue_slim_since_limit(self):
+        await self.bind_owner()
+        async with self.http.get(
+                self.base + "/queue?slim=1", headers=AUTH) as resp:
+            data = await resp.json()
+        self.assertEqual(len(data["batches"]), 1)
+        self.assertNotIn("messages", data["batches"][0])
+        self.assertIn("media_ids", data["batches"][0])
+        async with self.http.get(
+                self.base + "/queue?slim=1&since=9999999999",
+                headers=AUTH) as resp:
+            data = await resp.json()
+        self.assertEqual(data["batches"], [])
+
+    async def test_inbound_media_dedup_no_redownload(self):
+        await self.bind_owner()
+        self.relay.cfg.batch_merge_window_s = 0
+        fetches = {"n": 0}
+        orig = self.relay._media_fetcher
+
+        async def counting(url):
+            fetches["n"] += 1
+            async for chunk in orig(url):
+                yield chunk
+
+        self.relay._media_fetcher = counting
+        msg = {
+            "from_user_id": "owner-1",
+            "item_list": [{
+                "type": 2,
+                "image_item": {"media": {
+                    "encrypt_query_param": "param-dedup",
+                    "aes_key": key_to_wire(self.media_key),
+                }},
+            }],
+        }
+        await self.relay.process_message({**msg, "msg_id": "img-1"})
+        await self.relay.process_message({**msg, "msg_id": "img-2"})
+        self.assertEqual(fetches["n"], 1)
+
     # Session re-import: valid = one-shot 410; revoked = re-import allowed
     async def test_session_reimport_after_revocation(self):
         # 1. Import succeeds; while valid, re-import and reset are refused.

@@ -62,6 +62,8 @@ class Config:
     receipt_mode: str = "typing"             # typing | text | off
     receipt_text: str = "收到"
     receipt_window_s: float = 60.0           # receipt at most once per window
+    batch_text_max_chars: int = 8000         # queue payload text cap (0=off)
+    queue_slim_default: bool = False         # /queue slim fields by default
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -102,4 +104,7 @@ class Config:
             receipt_mode=os.environ.get("RECEIPT_MODE", "typing").strip().lower() or "typing",
             receipt_text=os.environ.get("RECEIPT_TEXT", "收到"),
             receipt_window_s=max(0.0, _float_env("RECEIPT_WINDOW_S", 60.0)),
+            batch_text_max_chars=max(0, _int_env("BATCH_TEXT_MAX_CHARS", 8000)),
+            queue_slim_default=os.environ.get(
+                "QUEUE_SLIM_DEFAULT", "").strip().lower() in ("1", "true", "yes"),
         )

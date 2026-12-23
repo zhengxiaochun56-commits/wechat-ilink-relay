@@ -5,6 +5,163 @@
 
 与 其他中继 严格物理隔离：不改 其他中继 现有 DO/路由，不触碰在跑的 其他账号。唤醒走独立 wake-mail Worker（见 `wake-mail-worker/`）。
 
+## 新手部署（照抄版）
+
+### 0. 前置条件
+- 一个能扫码的微信账号（主人本人操作扫码，不要把 session 发给任何人，它等同密码）。
+- 一台能跑 Docker 的机器或容器平台账号（本机、VPS、云容器均可）；需要一个持久化目录存数据（队列、媒体、session），重启不能丢。
+- 本机装好：`git`、`docker`、`curl`、`python3`（客户端 queue.py 用，标准库即可）。验证：
+  ```
+  docker --version && curl --version | head -1 && python3 --version
+  ```
+  预期：三行版本号。缺哪个先装哪个（Docker 官网下 Docker Desktop / 按发行版包管理器装 docker.io）。
+- 可选：Cloudflare 账号（部署 wake-mail 唤醒邮件 Worker 用；不用邮件唤醒时可跳过，改用客户端轮询 `/health` 的 queue_depth）。
+
+### 1. 拿代码、生成密钥
+```
+git clone <仓库地址> wechat-ilink-relay
+cd wechat-ilink-relay
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+预期输出一行随机串，这就是 `RELAY_TOKEN`（中继 API 的 Bearer 密钥，自己生成、自己保管，不要提交进 git）。
+再生成一个当 `WAKE_EMAIL_SECRET`（中继和 wake-mail Worker 共用同一值）：
+```
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+### 2. 变量从哪拿（对照 .env.example）
+| 变量 | 来源 |
+|---|---|
+| `RELAY_TOKEN` | 上一步自己生成的随机串 |
+| `DATA_DIR` | 容器内数据目录，默认 `/data`，不用改 |
+| `PORT` | 容器监听端口，默认 8080；云平台给了 PORT 就用平台的 |
+| `OWNER_SENDER_ID` | 主人微信 sender_id（扫码后首条消息进 pending 可查，见第 6 步）；不知道就先留空走确认流程 |
+| `WAKE_EMAIL_TO` | 收唤醒邮件的邮箱（你自己的） |
+| `WAKE_EMAIL_ENDPOINT` | wake-mail Worker 部署后的地址，形如 `https://wake-mail.<你的域名>/wake`（第 4 步拿到） |
+| `WAKE_EMAIL_SECRET` | 第 1 步生成的第二个随机串 |
+| 其余变量 | 都有默认值，新手不用填，见 `.env.example` 注释 |
+
+### 3. 构建并启动中继
+本机 Docker：
+```
+docker build -t wechat-ilink-relay .
+docker run -d --name wechat-relay -p 8080:8080 \
+  -v wechat-relay-data:/data \
+  -e RELAY_TOKEN=<第1步的随机串> \
+  wechat-ilink-relay
+```
+预期：输出一串容器 ID。验证：
+```
+curl -s http://127.0.0.1:8080/health
+```
+预期：`{"ok": true, "session_ok": false, "queue_depth": 0, ...}`。session_ok=false 是正常的，还没扫码（第 5 步）。
+云容器平台：用本目录 Dockerfile 构建，挂持久卷到 `/data`，env 填 `RELAY_TOKEN`（及第 4 步的三个 WAKE_*），健康检查路径 `/health`，把平台给的域名记为 `https://<你的中继域名>`，下文命令里的 `http://127.0.0.1:8080` 换成它。
+
+不用 Docker 直接跑（需 Python 3.11+）：
+```
+pip install -r requirements.txt
+RELAY_TOKEN=<随机串> DATA_DIR=./data PORT=8080 python -m relay
+```
+预期：进程常驻无报错，另开终端 curl /health 同上。
+
+### 4. 部署 wake-mail Worker（可选，邮件唤醒）
+不用邮件唤醒可跳过本步（客户端自己轮询 queue_depth 即可）。
+1. 装 wrangler 并登录：`npm i -g wrangler && wrangler login`（预期浏览器打开 Cloudflare 授权页，授权后终端显示成功）。
+2. 编辑 `wake-mail-worker/wrangler.toml`：取消注释一种发信方式——Cloudflare Email Service 的 `[[send_email]]` binding（填 destination 为你的收件邮箱，需先在 Cloudflare 后台验证该收件地址，验证邮件点链接确认），或通用邮件 API 的 `MAIL_API_URL`；填 vars `WAKE_FROM`（发信地址，需是你域名下已配置发信的地址）、`WAKE_ALLOWED_TO`（允许收件列表，逗号分隔，填你的邮箱）。
+3. 设密钥并部署：
+   ```
+   cd wake-mail-worker
+   wrangler secret put WAKE_SECRET   # 粘贴第1步的 WAKE_EMAIL_SECRET
+   wrangler deploy
+   ```
+   预期：输出 Worker 地址。给它绑独立子域名（如 `wake-mail.<你的域名>`）后，端点就是 `https://wake-mail.<你的域名>/wake`。
+4. 回中继填 env 并重启：`WAKE_EMAIL_TO=<你的邮箱>`、`WAKE_EMAIL_ENDPOINT=https://wake-mail.<你的域名>/wake`、`WAKE_EMAIL_SECRET=<同上>`。
+5. 验证（把占位换成你的值）：
+   ```
+   curl -s -X POST https://wake-mail.<你的域名>/wake \
+     -H "Authorization: Bearer <WAKE_EMAIL_SECRET>" \
+     -H "Content-Type: application/json" \
+     -d '{"batch_id":"test-1","to":"<你的邮箱>"}'
+   ```
+   预期：200 且邮箱收到一封只有 batch_id 的邮件。401=密钥不对；500 not_configured=发信方式没配；502=发信失败（多为收件地址未在 Cloudflare 验证）。
+
+### 5. 扫码拿 session 并导入
+中继本身不生成二维码：session 来自微信 ClawBot / iLink 扫码登录工具（主人本人扫码，微信内「我 > 设置 > 插件 > 微信 ClawBot」完成启用/授权；出现验证码只在自己主动发起连接时输入）。扫码工具产出的 session JSON 形如 `{"bot_token": "<...>"}`（也接受 token/access_token 字段）。
+导入（一次性，导入成功后接口自动关闭防覆盖）：
+```
+curl -s -X POST http://127.0.0.1:8080/session/import \
+  -H "Authorization: Bearer <RELAY_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"session": {"bot_token": "<扫码得到的 bot_token>"}}'
+```
+预期：200。400=session 格式不对（检查 JSON）；410=已有有效 session 不能覆盖（失效后会自动放行，或先 POST /session/reset，force 重置见接口表）。
+再验：`curl -s http://127.0.0.1:8080/health` 预期 `session_ok: true`。
+
+### 6. 绑定主人
+1. 用主人微信给 ClawBot 发一条消息（如「你好」）。
+2. 查待确认列表：
+   ```
+   curl -s http://127.0.0.1:8080/owner/pending -H "Authorization: Bearer <RELAY_TOKEN>"
+   ```
+   预期：pending 列表里有主人的 sender_id。
+3. 确认：
+   ```
+   curl -s -X POST http://127.0.0.1:8080/owner/confirm \
+     -H "Authorization: Bearer <RELAY_TOKEN>" -H "Content-Type: application/json" \
+     -d '{"sender_id": "<上一步的 sender_id>"}'
+   ```
+   预期：200。之后只有主人消息入队+唤醒，其他人只进 pending。也可以把 sender_id 填进 env `OWNER_SENDER_ID` 预绑，重启生效。
+
+### 7. queue 客户端验证收发
+```
+cd <仓库目录>
+echo -n "<RELAY_TOKEN>" > .relay-token && chmod 600 .relay-token
+export RELAY_BASE_URL=http://127.0.0.1:8080   # 云部署换成 https://<你的中继域名>
+python3 queue.py list
+```
+预期：JSON，含 batches（主人刚发的消息）和 context_recent。
+回一条并排空：
+```
+python3 queue.py reply "收到，测试成功"
+python3 queue.py ack <list 里的 batch_id>
+python3 queue.py list
+```
+预期：微信收到回复；第二次 list 的 batches 为空、health 的 queue_depth=0。全流程通。
+发图片/文件：`python3 queue.py send-media image <图片路径>`（kind 可选 image/file/video/voice）。
+
+### 8. 常见报错排查
+| 现象 | 原因与处理 |
+|---|---|
+| curl /health 连接拒绝 | 容器没起来：`docker logs wechat-relay` 看报错；端口被占就换 `-p 18080:8080` |
+| 401 unauthorized | Bearer 不对：检查 RELAY_TOKEN 与 .relay-token 是否同值、有无多余空格/换行 |
+| session_ok=false | 没导入或已失效：重扫后按第 5 步重导入；有效 session 时导入返 410 是防覆盖，失效后自动放行 |
+| 微信发消息队列没动静 | 没绑主人（第 6 步）或 session 失效；查 /owner/pending 和 /health |
+| reply 返 token_expired | context_token 过期（约一天）：主人先发一条消息刷新，再重发 |
+| reply 200 但微信没收到 | 出站被微信侧静默丢弃（账号级频控）：停发冷却几小时，恢复后只发短消息、避免连发长文 |
+| 扫码提示暂时无法链接 | 扫码过频：停几小时再扫，期间不要反复重绑 |
+| wake 邮件没到 | 查 Worker 部署与收件验证（第 4 步验证命令）；中继侧 wake 会自动退避重试，队列消息不丢，客户端轮询也能处理 |
+| 413 / 507 | 媒体超上限（默认 50MB）/ 磁盘满：调 MAX_MEDIA_BYTES 或清数据卷（已 ack 媒体会自动清理） |
+| 重启后 session/队列没了 | 数据目录没持久化：Docker 要挂 `-v` 卷、云平台要挂持久卷到 /data |
+
+### 9. 每个文件是干什么的
+| 文件 | 用途 |
+|---|---|
+| `relay/app.py` | 主服务：HTTP 接口、长轮询收消息、批次合并、唤醒、typing、清理循环 |
+| `relay/ilink.py` | iLink 协议客户端：收发消息、媒体上传下载、session 校验与落盘 |
+| `relay/db.py` | SQLite 存储：队列批次、媒体元数据、outbound 幂等状态、wake outbox、去重、主人绑定 |
+| `relay/config.py` | 环境变量配置（全部占位，零硬编码密钥/地址） |
+| `relay/crypto_util.py` | 媒体 AES-128-ECB + PKCS7 加解密 |
+| `relay/security.py` | Bearer 鉴权、CDN 白名单、文件名消毒、MIME 嗅探 |
+| `relay/__main__.py` | 启动入口：`python -m relay` |
+| `queue.py` | 客户端 helper：拉队列/回复/ack/发媒体/typing + 本地 context_recent 日志 |
+| `WECHAT-WORKER.md` | 客户端处理消息的规程（先读上下文、只答当前批次、防跑题） |
+| `wake-mail-worker/` | 独立唤醒邮件 Worker（src/index.js 入口、src/mime.js 邮件组装、wrangler.toml 部署配置） |
+| `tests/test_relay.py` | 离线测试（假 iLink，无网络无真账号） |
+| `Dockerfile` / `requirements.txt` | 容器构建与 Python 依赖（aiohttp、cryptography） |
+| `.env.example` / `.gitignore` | 环境变量模板（占位）/ 防密钥误提交清单 |
+| `LICENSE` | MIT License |
+
+
 ## 接口契约
 
 | 接口 | 鉴权 | 说明 |
@@ -60,6 +217,58 @@ node --test wake-mail-worker/test/mime.test.mjs
 - session 存部署平台，等同密码；登录态吊销/过期后需重扫并重导入（session_ok=false 时导入口自动放行，有效时不可覆盖，force 重置除外）。
 - Volume 0.5GB 硬顶：出站单文件默认 50MB、单份临时文件流式加密直传；盘满入站只存元数据并标注「中继盘满未下载」，出站返 507。
 - 出站可能被微信侧静默丢弃（接口 200 但未送达），疑似账号级频控/限制；出现时停止连发测试、冷却后再单条验证，避免长篇/连发。
+
+## 行为细节
+
+### context_token 过期与媒体重试
+- 主动发送依赖入站带来的 context_token（约一天过期，入站时自动刷新落库）。
+- 文字发送过期：`POST /reply` 返 409 `{"error":"token_expired","sent_segments":N}`，已发段数如实报，不假成功；主人再发一条刷新 token 后重发未发部分。
+- 媒体发送过期：明确记 `status=failed, error=token_expired`（不是 send_unknown），响应带 `retryable=true`；token 刷新后用**同一 Idempotency-Key + 同一内容**重试可成功。内容不同返 409 `idempotency_conflict`；已 sent 的重放只报 `duplicate=true` 不重发；`send_unknown`（结果不明）重放返 409 `duplicate_not_sent`，不误拦也不假成功。状态可经 `GET /reply-media/<key>` 查询。
+
+### 自检字段（GET /health，无鉴权）
+`ok`、`session_ok`（登录态是否有效）、`queue_depth`（未 ack 批次数）、`oldest_unacked_age_s`（最旧未 ack 年龄秒）、`typing_active`（输入指示是否在亮）、`uptime_s`/`uptime`。积压自检：`oldest_unacked_age_s` 超 `BACKLOG_AGE_THRESHOLD_S`（默认 600）或 `queue_depth` 超 `BACKLOG_DEPTH_THRESHOLD`（默认 20）时告警并重唤醒一次，`BACKLOG_ALERT_COOLDOWN_S`（默认 600）内不重复；告警邮件只带 batch_id。
+
+### wake outbox 重试退避
+- 唤醒先落库（与批次同事务入 wake_outbox），再异步发送；失败/崩溃/重启后由重试循环补发，不丢唤醒。
+- 退避：`min(300, WAKE_RETRY_BASE_S × 2^attempts)` 秒（基数默认 5s，代码内配置），重试扫描间隔默认 30s；尝试达 `WAKE_MAX_ATTEMPTS`（默认 12）进 `dead_letter` 并告警，不再重试。
+- 同批次唤醒去重：`WAKE_DEDUP_WINDOW_S`（默认 600）内最多唤醒一次；已 sent/dead_letter 的批次不重唤醒。唤醒邮件只带 batch_id，不带消息内容。
+
+### typing 细节
+- 入站即回执：`RECEIPT_MODE=typing`（默认）点亮「正在输入…」，`text` 发短回执（`RECEIPT_TEXT`，默认「收到」），`off` 关闭；同一发送者 `RECEIPT_WINDOW_S`（默认 60）内最多一次。回执失败不阻塞处理。
+- typing 循环每 8 秒续亮，最长 600 秒；ticket 缓存 540 秒，失效自动刷新重试一次。队列 ack 排空自动取消（status=2）；也可 `POST /typing {"status":1|2}` 手动控制。typing 是 best-effort，失败只记日志。
+
+### 去重
+- 入站：平台 msg_id 优先作去重键（`id:<sender>:<msg_id>`），无 id 时用发送者+时间戳+内容规范化 JSON 的 sha256；重复投递不重复入队、不重复唤醒。长轮询游标只在整批处理成功后推进，崩溃重投靠去重兜底。
+- 连发合并：`BATCH_MERGE_WINDOW_S`（默认 10）内的连发并入同一未 ack 批次（payload 含 `messages`/`message_count`，`text` 为合并文本），只唤醒一次。
+- 出站：`Idempotency-Key` 防重，见上「媒体重试」。
+
+### 媒体清理与上限
+- 入站媒体流式下载解密落盘，单文件上限 `MAX_INBOUND_MEDIA_BYTES`（默认同 `MAX_MEDIA_BYTES`，50MB）；超限只记元数据不落盘。
+- 磁盘水位：媒体总量达 `MEDIA_WATERMARK_BYTES`（默认 400MB）或剩余空间低于 `DISK_RESERVE_BYTES`（默认 64MB）时只记元数据；出站上传盘满返 507。
+- 清理循环每 600 秒（代码内配置）删除已 ack 且保留期满（默认 ack 后 3600 秒）的媒体文件与记录；未 ack 媒体永不清理。关停时清半成品临时文件。
+
+### 语音与转写
+- 入站语音：平台 voice_item 自带转写文本（text/transcript 字段）时并入批次 `text`，语音文件本身仍按媒体落盘可拉取；无转写时只有媒体引用，需客户端自行转写。
+- 出站语音条：接口支持（kind=voice，须腾讯 SILK、带 playtime_ms 100..120000），但 iLink 通道实测静默丢弃，音频实际走 file，voice 仅保留待通道变化时复测。
+
+### CDN 白名单（SSRF 防护）
+- 入站媒体下载只允许 https 且主机在白名单内：默认 `novac2c.cdn.weixin.qq.com`，`CDN_EXTRA_HOSTS`（逗号分隔）可加；重定向逐跳校验，任一跳不在白名单即拒绝。
+- 媒体下载流式解密（AES-128-ECB + PKCS7），边下边解密落盘，不整文件进内存。
+
+### queue.py 客户端与 context_recent
+- `queue.py` 是客户端 helper：`RELAY_BASE_URL` 环境变量指向中继域名，token 读同目录 `.relay-token`（0600，不打印、不入库）。
+- 子命令：`list`（拉队列）、`ack <batch_id>`、`reply '<文本>'`、`media <media_id> <path>`、`send-media <kind> <path> [caption]`、`typing [stop]`、`context [N]`。
+- 本地对话日志 `context-log.jsonl`（0600，留最近 200 条）：`list` 记录新用户批次（按 batch_id 去重），`reply`/`send-media` 成功后记录助手侧；`list` 返回 `context_recent`（旧→新，不含当前 batches，每条文本截断 2000 字）。处理新批次前先读 `context_recent` 接上文，只答当前批次话题；队列为空说明已被另一路处理完，不要重复回复。
+
+
+### 省 Token 优化
+- 短消息合并窗口可调：`BATCH_MERGE_WINDOW_S`（默认 10，0=不合并），窗口内连发并入同一批次只唤醒一次。
+- 无意义不唤醒：无文字/转写/媒体的消息（如空白、未知类型）只记去重，不入队、不唤醒、不回执；重复投递同样不重复唤醒。
+- 长文本截断提示：批次 `text` 上限 `BATCH_TEXT_MAX_CHARS`（默认 8000，0=不限），超限截断并在文末标注「已截断：原文 N 字」，payload 带 `text_truncated`/`text_original_chars`；合并批次同样适用。
+- queue 增量精简：`GET /queue?slim=1&since=<epoch>&limit=<N>` 只返精简字段（batch_id/created_at/sender_id/text/text_truncated/message_count/media_ids/media 精简元数据），`since` 只拉该时间后批次；`QUEUE_SLIM_DEFAULT=1` 可设为默认精简。`queue.py list [since_epoch]` 默认走 slim。
+- 上下文截断/摘要上限可调（queue.py）：`CONTEXT_LOG_MAX`（日志留存条数，默认 200）、`CONTEXT_SHOW`（context_recent 返回条数，默认 30）、`CONTEXT_TEXT_CAP`（每条字数上限，默认 2000，超限标注已截断）。
+- 媒体去重不重复传：入站同一 CDN 对象（encrypt_query_param 相同）已落盘时直接复用，不重复下载解密；出站靠 Idempotency-Key 防重复发送（见媒体重试）。
+
 
 ## License
 
