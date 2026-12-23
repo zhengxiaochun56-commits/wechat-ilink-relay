@@ -63,4 +63,4 @@ node --test wake-mail-worker/test/mime.test.mjs
 
 ## License
 
-待定（TBD）：尚未选定开源许可证，发布前由仓库所有者确定。
+MIT License. See [LICENSE](LICENSE).
