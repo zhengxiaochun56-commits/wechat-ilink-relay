@@ -279,6 +279,12 @@ class Relay:
                             type(exc).__name__)
         return True
 
+    def _cap_text(self, text: str) -> tuple[str, bool, int]:
+        cap = self.cfg.batch_text_max_chars
+        if cap > 0 and len(text) > cap:
+            return text[:cap] + f"\n[已截断：原文 {len(text)} 字，仅保留前 {cap} 字]", True, len(text)
+        return text, False, len(text)
+
     # --------------------------------------------------------------- inbound
     async def process_message(self, msg: dict) -> str | None:
         """Process one inbound message. Returns batch_id or None (pending)."""
@@ -300,6 +306,23 @@ class Relay:
             return None
         if context_token:
             self.db.set_context_token(sender, context_token)
+        # Meaningless message (no text/transcript/media): no queue, no wake.
+        _items = msg.get("item_list") or msg.get("items") or []
+        _meaningful = False
+        if isinstance(_items, list):
+            for _it in _items:
+                if not isinstance(_it, dict):
+                    continue
+                _kind = ITEM_KIND.get(_it.get("type", _it.get("item_type")))
+                if _kind in ("image", "voice", "file", "video"):
+                    _meaningful = True
+                elif _kind == "text" and str(
+                        _first(_it.get("text_item") or {}, "text")
+                        or _first(_it, "text")).strip():
+                    _meaningful = True
+        if not _meaningful:
+            self.db.mark_seen(msg_key)
+            return None
         # Receipt immediately (typing/text, once per window), before media
         # ingest / wake, so the owner sees it while the client starts up.
         self.maybe_receipt(sender, context_token)
@@ -338,12 +361,16 @@ class Relay:
                     media_refs.append(media_id)
         text = "\n".join(texts)
         if open_batch and self.db.append_to_batch(
-                batch_id, text, media_refs, now):
+                batch_id, text, media_refs, now,
+                text_max_chars=self.cfg.batch_text_max_chars):
             self.db.mark_seen(msg_key)
             return batch_id  # merged: no second wake (dedup window)
+        text, truncated, orig_chars = self._cap_text(text)
         payload = {
             "sender_id": sender,
             "text": text,
+            "text_truncated": truncated,
+            "text_original_chars": orig_chars,
             "media_ids": media_refs,
             "received_at": now,
             "messages": [{"text": text, "media_ids": media_refs,
@@ -388,6 +415,15 @@ class Relay:
             log.warning("rejected media with malformed aes_key kind=%s", kind)
             record.update(status="rejected", note="malformed aes_key")
             self.db.add_media(record)
+            return media_id
+
+        # Media dedup: same CDN object already stored -> reuse, no re-download.
+        existing = self.db.find_stored_media_by_encrypt_param(encrypt_param)
+        if existing and existing.get("path") and os.path.exists(existing["path"]):
+            record.update(size=existing.get("size", 0), md5=existing.get("md5", ""),
+                          mime=existing.get("mime", "application/octet-stream"),
+                          path=existing["path"], status="stored", note="deduped")
+            self.db.add_media(record, aes_key_wire, encrypt_param)
             return media_id
 
         # Disk-full gate: DB watermark AND actual free space (the volume
@@ -649,7 +685,8 @@ class Relay:
         for media in self.db.expired_acked_media(
             self.cfg.media_retain_after_ack_s, now
         ):
-            if media.get("path"):
+            if media.get("path") and \
+                    self.db.media_path_refcount(media["path"]) <= 1:
                 try:
                     os.unlink(media["path"])
                 except FileNotFoundError:
@@ -745,7 +782,38 @@ def build_app(relay: Relay) -> web.Application:
         })
 
     async def get_queue(request):
-        return json_response({"batches": relay.db.unacked_batches()})
+        q = request.query
+        try:
+            since = float(q.get("since") or 0)
+        except ValueError:
+            since = 0.0
+        try:
+            limit = max(0, int(q.get("limit") or 0))
+        except ValueError:
+            limit = 0
+        slim = q.get("slim")
+        slim = (slim.lower() in ("1", "true", "yes")) if slim is not None \
+            else cfg.queue_slim_default
+        batches = relay.db.unacked_batches(since=since, limit=limit)
+        if slim:
+            slim_batches = []
+            for b in batches:
+                slim_batches.append({
+                    "batch_id": b.get("batch_id"),
+                    "created_at": b.get("created_at"),
+                    "sender_id": b.get("sender_id"),
+                    "text": b.get("text", ""),
+                    "text_truncated": b.get("text_truncated", False),
+                    "message_count": b.get("message_count", 1),
+                    "media_ids": b.get("media_ids", []),
+                    "media": [{
+                        "media_id": m.get("media_id"), "kind": m.get("kind"),
+                        "filename": m.get("filename"), "size": m.get("size"),
+                        "status": m.get("status"),
+                    } for m in b.get("media", [])],
+                })
+            batches = slim_batches
+        return json_response({"batches": batches})
 
     async def ack(request):
         data = await read_json_limited(request, cfg.json_body_limit)

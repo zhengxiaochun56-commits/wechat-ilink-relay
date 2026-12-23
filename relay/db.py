@@ -188,11 +188,16 @@ class Db:
                 )
             self._conn.commit()
 
-    def unacked_batches(self) -> list[dict]:
+    def unacked_batches(self, since: float = 0.0,
+                        limit: int = 0) -> list[dict]:
+        sql = ("SELECT * FROM batches WHERE acked_at IS NULL "
+               "AND created_at>? ORDER BY created_at")
+        params: list = [since]
+        if limit > 0:
+            sql += " LIMIT ?"
+            params.append(limit)
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM batches WHERE acked_at IS NULL ORDER BY created_at"
-            ).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         out = []
         for row in rows:
             payload = json.loads(row["payload_json"])
@@ -227,7 +232,8 @@ class Db:
         return None
 
     def append_to_batch(self, batch_id: str, text: str,
-                        media_ids: list, received_at: float) -> bool:
+                        media_ids: list, received_at: float,
+                        text_max_chars: int = 0) -> bool:
         """Merge one inbound message into an open (unacked) batch.
         Returns False if batch missing/already acked (caller makes new)."""
         with self._lock:
@@ -248,8 +254,17 @@ class Db:
                              "received_at": received_at})
             payload["messages"] = messages
             payload["message_count"] = len(messages)
-            payload["text"] = "\n".join(
+            merged = "\n".join(
                 m["text"] for m in messages if m.get("text"))
+            payload["text_original_chars"] = len(merged)
+            if text_max_chars > 0 and len(merged) > text_max_chars:
+                payload["text"] = merged[:text_max_chars] + (
+                    f"\n[已截断：原文 {len(merged)} 字，"
+                    f"仅保留前 {text_max_chars} 字]")
+                payload["text_truncated"] = True
+            else:
+                payload["text"] = merged
+                payload["text_truncated"] = False
             merged_media = list(payload.get("media_ids", []))
             for mid in media_ids:
                 if mid not in merged_media:
@@ -324,6 +339,26 @@ class Db:
                 "SELECT * FROM media WHERE media_id=?", (media_id,)
             ).fetchone()
         return dict(row) if row else None
+
+    def find_stored_media_by_encrypt_param(self, param: str) -> dict | None:
+        """Dedup: same CDN encrypt_query_param already stored -> reuse."""
+        if not param:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT m.* FROM media m JOIN media_secrets s "
+                "ON s.media_id=m.media_id "
+                "WHERE s.encrypt_query_param=? AND m.status='stored' "
+                "AND m.path<>'' ORDER BY m.created_at LIMIT 1",
+                (param,)).fetchone()
+        return dict(row) if row else None
+
+    def media_path_refcount(self, path: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM media WHERE path=?",
+                (path,)).fetchone()
+        return int(row["n"]) if row else 0
 
     def media_total_bytes(self) -> int:
         with self._lock:

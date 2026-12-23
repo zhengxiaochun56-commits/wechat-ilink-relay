@@ -15,9 +15,9 @@ BASE = os.environ.get("RELAY_BASE_URL", "https://<your-relay-domain>")
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN = open(os.path.join(HERE, ".relay-token")).read().strip()
 LOG = os.path.join(HERE, "context-log.jsonl")
-LOG_MAX = 200          # entries kept on disk
-CONTEXT_SHOW = 30      # entries returned by `list`
-TEXT_CAP = 2000        # chars per entry shown in context_recent
+LOG_MAX = int(os.environ.get("CONTEXT_LOG_MAX", "200"))      # entries on disk
+CONTEXT_SHOW = int(os.environ.get("CONTEXT_SHOW", "30"))     # entries in `list`
+TEXT_CAP = int(os.environ.get("CONTEXT_TEXT_CAP", "2000"))   # chars/entry shown
 
 def call(method, path, body=None, raw=None, headers=None):
     h = {"Authorization": f"Bearer {TOKEN}"}
@@ -66,15 +66,21 @@ def recent(entries, exclude_batch_ids=()):
     show = [e for e in entries if e.get("batch_id") not in exclude_batch_ids]
     out = []
     for e in show[-CONTEXT_SHOW:]:
-        item = {"role": e.get("role"), "ts": e.get("ts"),
-                "text": (e.get("text") or "")[:TEXT_CAP]}
+        full = e.get("text") or ""
+        shown = full[:TEXT_CAP]
+        if len(full) > TEXT_CAP:
+            shown += f"\n[已截断：原文 {len(full)} 字，仅保留前 {TEXT_CAP} 字]"
+        item = {"role": e.get("role"), "ts": e.get("ts"), "text": shown}
         if e.get("media_ids"): item["media_ids"] = e["media_ids"]
         out.append(item)
     return out
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
 if cmd == "list":
-    s, b = call("GET", "/queue")
+    _q = "/queue?slim=1"
+    if len(sys.argv) > 2:
+        _q += "&since=" + urllib.request.quote(sys.argv[2])
+    s, b = call("GET", _q)
     try:
         data = json.loads(b.decode())
     except ValueError:
