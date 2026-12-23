@@ -19,7 +19,7 @@ from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
 
-from .crypto_util import encrypt_file_stream, key_to_wire, new_media_key, pkcs7_padded_size
+from .crypto_util import encrypt_bytes, key_to_wire, new_media_key, pkcs7_padded_size
 from .security import CdnNotAllowedError, check_cdn_url
 
 CDN_BASE = "https://novac2c.cdn.weixin.qq.com/c2c"
@@ -232,18 +232,20 @@ class ILinkClient:
 
         http = await self._session()
         encrypted_param = ""
+        with open(path, "rb") as fh:
+            ciphertext = encrypt_bytes(key, fh.read()); assert len(ciphertext) == cipher_size
         try:
             url = upload_url
             for _hop in range(6):
                 check_cdn_url(url, self.cdn_hosts)  # every hop, incl. redirects
                 async with http.post(
                     url,
-                    data=encrypt_file_stream(key, path),
+                    data=ciphertext,
                     headers={"Content-Type": "application/octet-stream", "Content-Length": str(cipher_size)},
                     timeout=aiohttp.ClientTimeout(total=600),
                     allow_redirects=False,
                 ) as resp:
-                    await resp.read()
+                    resp_body = await resp.read()
                     if resp.status in (301, 302, 303, 307, 308):
                         location = resp.headers.get("Location", "")
                         if not location:
@@ -255,7 +257,7 @@ class ILinkClient:
                         check_cdn_url(url, self.cdn_hosts)
                         continue
                     if resp.status >= 400:
-                        raise ILinkError(f"cdn upload http {resp.status}")
+                        snippet = resp_body[:300].decode("utf-8", "replace"); raise ILinkError(f"cdn upload http {resp.status} body={snippet!r}")
                     encrypted_param = resp.headers.get("x-encrypted-param", "")
                     break
             else:
