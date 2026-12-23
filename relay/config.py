@@ -64,6 +64,16 @@ class Config:
     receipt_window_s: float = 60.0           # receipt at most once per window
     batch_text_max_chars: int = 8000         # queue payload text cap (0=off)
     queue_slim_default: bool = False         # /queue slim fields by default
+    admin_token: str = ""                    # optional: session/owner admin ops
+    alert_webhook_url: str = ""              # optional: POST alert JSON here
+    alert_via_wake_mail: bool = True         # alert also via wake-mail channel
+    auth_fail_limit: int = 20                # failed auth per window -> 429
+    auth_fail_window_s: float = 60.0
+    health_require_auth: bool = False
+    seen_retain_days: float = 30.0
+    acked_retain_days: float = 7.0
+    outbound_retain_days: float = 7.0
+    ack_require_replied: bool = False        # ack must carry replied=true
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -107,4 +117,21 @@ class Config:
             batch_text_max_chars=max(0, _int_env("BATCH_TEXT_MAX_CHARS", 8000)),
             queue_slim_default=os.environ.get(
                 "QUEUE_SLIM_DEFAULT", "").strip().lower() in ("1", "true", "yes"),
+            admin_token=os.environ.get("ADMIN_TOKEN", "").strip(),
+            alert_webhook_url=os.environ.get("ALERT_WEBHOOK_URL", "").strip(),
+            alert_via_wake_mail=os.environ.get(
+                "ALERT_VIA_WAKE_MAIL", "1").strip().lower()
+                not in ("0", "false", "no"),
+            auth_fail_limit=max(1, _int_env("AUTH_FAIL_LIMIT", 20)),
+            auth_fail_window_s=max(1.0, _float_env("AUTH_FAIL_WINDOW_S", 60.0)),
+            health_require_auth=os.environ.get(
+                "HEALTH_REQUIRE_AUTH", "").strip().lower()
+                in ("1", "true", "yes"),
+            seen_retain_days=max(0.0, _float_env("SEEN_RETAIN_DAYS", 30.0)),
+            acked_retain_days=max(0.0, _float_env("ACKED_RETAIN_DAYS", 7.0)),
+            outbound_retain_days=max(
+                0.0, _float_env("OUTBOUND_RETAIN_DAYS", 7.0)),
+            ack_require_replied=os.environ.get(
+                "ACK_REQUIRE_REPLIED", "").strip().lower()
+                in ("1", "true", "yes"),
         )

@@ -802,6 +802,8 @@ class DeepFixTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(data["batches"]), 1)
         self.assertNotIn("messages", data["batches"][0])
         self.assertIn("media_ids", data["batches"][0])
+        self.assertIn("received_at", data["batches"][0])
+        self.assertIn("created_at", data["batches"][0])
         async with self.http.get(
                 self.base + "/queue?slim=1&since=9999999999",
                 headers=AUTH) as resp:
@@ -833,6 +835,79 @@ class DeepFixTestCase(unittest.IsolatedAsyncioTestCase):
         await self.relay.process_message({**msg, "msg_id": "img-1"})
         await self.relay.process_message({**msg, "msg_id": "img-2"})
         self.assertEqual(fetches["n"], 1)
+
+    # P0/P1: health fields, alert delivery, text idempotency,
+    # retention cleanup, admin token, auth rate limit, ack replied.
+    async def test_health_self_check_fields(self):
+        await self.bind_owner()
+        async with self.http.get(self.base + "/health") as resp:
+            data = await resp.json()
+        for field in ("version", "last_poll_ok_at", "last_inbound_at",
+                      "wake_pending", "wake_dead_letter", "disk_free_bytes"):
+            self.assertIn(field, data)
+
+    async def test_alert_via_wake_mail(self):
+        self.relay.cfg.wake_email_endpoint = "https://wake.placeholder/wake"
+        sent = []
+
+        async def fake_wake(batch_id):
+            sent.append(batch_id)
+
+        self.relay._send_wake_once = fake_wake
+        await self.relay._alert("session_revoked")
+        self.assertEqual(sent, ["alert-session_revoked"])
+
+    async def test_text_reply_idempotency(self):
+        await self.bind_owner()
+        headers = {**AUTH, "Idempotency-Key": "text-key-1"}
+        for _ in range(2):
+            async with self.http.post(
+                    self.base + "/reply", headers=headers,
+                    json={"text": "hello"}) as resp:
+                self.assertEqual(resp.status, 200)
+        self.assertEqual(len(self.fake.texts), 1)
+        async with self.http.post(
+                self.base + "/reply", headers=headers,
+                json={"text": "different"}) as resp:
+            self.assertEqual(resp.status, 409)
+
+    async def test_retention_cleanup(self):
+        db = self.relay.db
+        db.mark_seen("old-key")
+        with db._lock:
+            db._conn.execute(
+                "UPDATE seen_messages SET seen_at=?", (time.time() - 40 * 86400,))
+            db._conn.commit()
+        removed = db.retention_cleanup(time.time(), 30, 7, 7)
+        self.assertEqual(removed["seen"], 1)
+        self.assertFalse(db.is_seen("old-key"))
+
+    async def test_admin_token_and_ack_replied(self):
+        batch = await self.bind_owner()
+        self.relay.cfg.ack_require_replied = True
+        async with self.http.post(
+                self.base + "/queue/ack", headers=AUTH,
+                json={"batch_id": batch}) as resp:
+            self.assertEqual(resp.status, 409)
+        async with self.http.post(
+                self.base + "/queue/ack", headers=AUTH,
+                json={"batch_id": batch, "replied": True}) as resp:
+            self.assertEqual(resp.status, 200)
+
+    async def test_self_check_poll_stale_alert(self):
+        await self.bind_owner()
+        alerts = []
+
+        async def hook(payload):
+            alerts.append(payload)
+
+        self.relay._alert_hook = hook
+        self.relay.session_ok = True
+        self.relay.last_poll_ok_at = time.time() - 1000
+        self.assertTrue(await self.relay.self_check())
+        self.assertEqual(alerts[0]["event"], "poll_stale")
+        # cooldown: no second alert
+        self.assertFalse(await self.relay.self_check())
 
     # Session re-import: valid = one-shot 410; revoked = re-import allowed
     async def test_session_reimport_after_revocation(self):

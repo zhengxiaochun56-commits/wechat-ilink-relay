@@ -360,6 +360,56 @@ class Db:
                 (path,)).fetchone()
         return int(row["n"]) if row else 0
 
+    def wake_counts(self) -> dict:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS n FROM wake_outbox "
+                "GROUP BY status").fetchall()
+        counts = {r["status"]: int(r["n"]) for r in rows}
+        return {"pending": counts.get("pending", 0),
+                "dead_letter": counts.get("dead_letter", 0),
+                "sent": counts.get("sent", 0)}
+
+    def retention_cleanup(self, now: float, seen_days: float,
+                          acked_days: float,
+                          outbound_days: float) -> dict:
+        """Delete expired seen/acked/outbound rows. 0 days = keep forever.
+        media_secrets rows go with their media (handled in app cleanup);
+        here orphan secrets (media already gone) are swept too."""
+        removed = {}
+        with self._lock:
+            if seen_days > 0:
+                cur = self._conn.execute(
+                    "DELETE FROM seen_messages WHERE seen_at<?",
+                    (now - seen_days * 86400,))
+                removed["seen"] = cur.rowcount
+            if acked_days > 0:
+                cur = self._conn.execute(
+                    "DELETE FROM batches WHERE acked_at IS NOT NULL "
+                    "AND acked_at<?", (now - acked_days * 86400,))
+                removed["acked_batches"] = cur.rowcount
+                cur = self._conn.execute(
+                    "DELETE FROM wake_outbox WHERE status='sent' "
+                    "AND updated_at<?", (now - acked_days * 86400,))
+                removed["wake_sent"] = cur.rowcount
+            if outbound_days > 0:
+                cur = self._conn.execute(
+                    "DELETE FROM outbound WHERE updated_at<?",
+                    (now - outbound_days * 86400,))
+                removed["outbound"] = cur.rowcount
+            cur = self._conn.execute(
+                "DELETE FROM media_secrets WHERE media_id NOT IN "
+                "(SELECT media_id FROM media)")
+            removed["orphan_media_secrets"] = cur.rowcount
+            self._conn.commit()
+        return removed
+
+    def delete_media_secret(self, media_id: str):
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM media_secrets WHERE media_id=?", (media_id,))
+            self._conn.commit()
+
     def media_total_bytes(self) -> int:
         with self._lock:
             row = self._conn.execute(

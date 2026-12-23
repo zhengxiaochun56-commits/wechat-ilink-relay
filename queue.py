@@ -11,18 +11,30 @@ assistant side after a successful send. Read context_recent before
 replying and answer only the newest batch(es), in that context.
 """
 import fcntl, json, os, sys, time, urllib.request, urllib.error, uuid
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from context_policy import mark_important, plan_context, recent_rounds
 BASE = os.environ.get("RELAY_BASE_URL", "https://<your-relay-domain>")
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOKEN = open(os.path.join(HERE, ".relay-token")).read().strip()
+try:
+    TOKEN = open(os.path.join(HERE, ".relay-token")).read().strip()
+except OSError:
+    TOKEN = os.environ.get("RELAY_TOKEN", "").strip()
+if not TOKEN:
+    print("missing relay token: put it in .relay-token (chmod 600) "
+          "or set RELAY_TOKEN", file=sys.stderr)
+    sys.exit(2)
+if "<your-relay-domain>" in BASE:
+    print("RELAY_BASE_URL not set (still placeholder)", file=sys.stderr)
+    sys.exit(2)
 LOG = os.path.join(HERE, "context-log.jsonl")
 LOG_MAX = int(os.environ.get("CONTEXT_LOG_MAX", "200"))      # entries on disk
-CONTEXT_SHOW = int(os.environ.get("CONTEXT_SHOW", "30"))     # entries in `list`
-TEXT_CAP = int(os.environ.get("CONTEXT_TEXT_CAP", "2000"))   # chars/entry shown
+CONTEXT_SHOW = int(os.environ.get("CONTEXT_SHOW", "10"))     # entries in `list`
+TEXT_CAP = int(os.environ.get("CONTEXT_TEXT_CAP", "500"))   # chars/entry shown
 
-def call(method, path, body=None, raw=None, headers=None):
+def call(method, path, body=None, raw=None, headers=None, raw_file=None):
     h = {"Authorization": f"Bearer {TOKEN}"}
     if headers: h.update(headers)
-    data = raw
+    data = raw_file if raw_file is not None else raw
     if body is not None:
         data = json.dumps(body).encode(); h["Content-Type"] = "application/json"
     req = urllib.request.Request(BASE + path, data=data, method=method, headers=h)
@@ -52,6 +64,9 @@ def log_entries(new_entries):
         for e in new_entries:
             if e.get("role") == "user" and e.get("batch_id") in seen:
                 continue
+            if len(e.get("text") or "") > TEXT_CAP:
+                e = {**e, "text": e["text"][:TEXT_CAP]}
+            e = {**e, "important": mark_important(e.get("text") or "")}
             entries.append(e)
             if e.get("role") == "user":
                 seen.add(e.get("batch_id"))
@@ -85,13 +100,20 @@ if cmd == "list":
         data = json.loads(b.decode())
     except ValueError:
         print(b.decode()); sys.exit(0)
-    batches = sorted(data.get("batches", []), key=lambda x: x.get("received_at", 0))
+    batches = sorted(data.get("batches", []), key=lambda x: x.get("received_at") or x.get("created_at") or 0)
     data["batches"] = batches
     new = [{"role": "user", "batch_id": x.get("batch_id"),
-            "ts": x.get("received_at"), "text": x.get("text", ""),
+            "ts": x.get("received_at") or x.get("created_at"), "text": x.get("text", ""),
             "media_ids": x.get("media_ids", [])} for x in batches]
     entries = log_entries(new)
-    data["context_recent"] = recent(entries, {x.get("batch_id") for x in batches})
+    latest_text = batches[-1].get("text", "") if batches else ""
+    plan = plan_context(latest_text)
+    data["plan_context"] = plan
+    if plan["clear_context"] or plan["read_rounds"] == 0:
+        data["context_recent"] = []
+    else:
+        shown = recent(entries, {x.get("batch_id") for x in batches})
+        data["context_recent"] = recent_rounds(shown, plan["read_rounds"])
     data["context_note"] = (
         "context_recent 是微信渠道最近的对话记录（旧→新），不含当前 batches。"
         "回复前先读它接上文：只回答 batches 里的最新消息，指代不清先结合上文推断，"
@@ -102,7 +124,9 @@ elif cmd == "context":
     entries = log_entries([])
     print(json.dumps(recent(entries), ensure_ascii=False))
 elif cmd == "ack":
-    s, b = call("POST", "/queue/ack", {"batch_id": sys.argv[2]}); print(s, b.decode())
+    s, b = call("POST", "/queue/ack",
+                {"batch_id": sys.argv[2], "replied": True})
+    print(s, b.decode())
 elif cmd == "reply":
     s, b = call("POST", "/reply", {"text": sys.argv[2]})
     print(s, b.decode())
@@ -110,32 +134,65 @@ elif cmd == "reply":
         log_entries([{"role": "assistant", "ts": time.time(), "text": sys.argv[2]}])
 elif cmd == "media":  # media <media_id> <outfile>
     s, b = call("GET", f"/media/{sys.argv[2]}")
+    if s != 200:
+        print(s, b.decode(errors="replace")); sys.exit(1)
     open(sys.argv[3], "wb").write(b); print(s, len(b), sys.argv[3])
-elif cmd == "send-media":  # send-media <kind> <file> [caption] [playtime_ms for voice]
+elif cmd == "send-media":  # send-media <kind> <file> [caption] [playtime_ms]
+    import hashlib
     kind, path = sys.argv[2], sys.argv[3]
     caption = sys.argv[4] if len(sys.argv) > 4 else ""
-    if caption:
-        print(call("POST", "/reply", {"text": caption})[0])
-    data = open(path, "rb").read()
     fn = os.path.basename(path)
-    if kind == "image" and len(data) > 220 * 1024:
+    send_path = path
+    tmp_out = None
+    if kind == "image" and os.path.getsize(path) > 220 * 1024:
         import subprocess, tempfile
-        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf: out = tf.name
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path, "-vf",
-                        "scale='min(1080,iw)':-2", "-q:v", "6", out], check=True)
-        data = open(out, "rb").read(); fn = os.path.splitext(fn)[0] + ".jpg"; os.unlink(out)
+        with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
+            tmp_out = tf.name
+        try:
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path, "-vf",
+                            "scale='min(1080,iw)':-2", "-q:v", "6", tmp_out],
+                           check=True)
+            send_path = tmp_out
+            fn = os.path.splitext(fn)[0] + ".jpg"
+        except Exception:
+            print("ffmpeg unavailable/failed; sending original image",
+                  file=sys.stderr)
+    # Deterministic idempotency key from streamed file hash (retry-safe,
+    # never loads the whole file into memory).
+    digest = hashlib.md5(kind.encode())
+    with open(send_path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
     extra = f"&playtime_ms={sys.argv[5]}" if kind == "voice" and len(sys.argv) > 5 else ""
-    s, b = call("POST", f"/reply-media?kind={kind}&filename={urllib.request.quote(fn)}{extra}",
-                raw=data, headers={"Idempotency-Key": uuid.uuid4().hex,
-                                   "Content-Type": "application/octet-stream"})
+    try:
+        with open(send_path, "rb") as fh:
+            s, b = call(
+                "POST",
+                f"/reply-media?kind={kind}&filename={urllib.request.quote(fn)}{extra}",
+                raw_file=fh,
+                headers={"Idempotency-Key": "media-" + digest.hexdigest(),
+                         "Content-Type": "application/octet-stream",
+                         "Content-Length": str(os.path.getsize(send_path))})
+    finally:
+        if tmp_out and os.path.exists(tmp_out):
+            os.unlink(tmp_out)
     print(s, b.decode())
     if s == 200:
+        # Caption only after media success: no orphan caption on failure.
+        if caption:
+            print(call("POST", "/reply", {"text": caption})[0])
         log_entries([{"role": "assistant", "ts": time.time(),
                       "text": (caption + f" [发送{kind}文件 {fn}]").strip()}])
 elif cmd == "typing":  # typing [start|stop]
     st = 2 if len(sys.argv) > 2 and sys.argv[2] == "stop" else 1
     s, b = call("POST", "/typing", {"status": st}); print(s, b.decode())
 elif cmd == "health":
-    print(urllib.request.urlopen(BASE + "/health", timeout=15).read().decode())
+    try:
+        print(urllib.request.urlopen(BASE + "/health", timeout=15)
+              .read().decode())
+    except Exception as exc:
+        print(f"health check failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        sys.exit(1)
 else:
     print("usage: list|context|ack <id>|reply <text>|typing [start|stop]|media <id> <out>|send-media <kind> <file> [caption]|health")
